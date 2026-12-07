@@ -7,6 +7,8 @@ import { EMBEDDING_MODEL } from "@/lib/models";
 import { embedTexts, embeddingsAvailable, toBlob } from "../ai";
 import { CanvasError, canvasDownload, canvasGet, getCanvasConfig } from "../canvas/client";
 import {
+  collectLinkedFiles,
+  fetchFileMeta,
   listRawAnnouncements,
   listRawAssignments,
   listRawCourses,
@@ -34,6 +36,8 @@ import { detectFileKind, extractFile, type Section } from "./extract";
  */
 
 const FRESH = { fresh: true } as const;
+const MAX_PAGES_SCANNED = 200;
+const MAX_LINKED_FILES = 400;
 
 type Globals = { __syncProgress?: SyncProgress; __indexVersion?: number };
 const g = globalThis as unknown as Globals;
@@ -289,6 +293,18 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
   const pages = new Map<string, RawPage | null>();
   for (const p of pageList) pages.set(p.url, p);
   for (const url of pageModule.keys()) if (!pages.has(url)) pages.set(url, null);
+  // Page bodies are read once: for indexing, and to find the files they link to.
+  const pageBodies = new Map<string, Promise<string>>();
+  const pageBody = (pageUrl: string) => {
+    let body = pageBodies.get(pageUrl);
+    if (!body) {
+      body = canvasGet<RawPage>(`/api/v1/courses/${courseId}/pages/${encodeURIComponent(pageUrl)}`, {}, FRESH).then(
+        (page) => page.body ?? "",
+      );
+      pageBodies.set(pageUrl, body);
+    }
+    return body;
+  };
   for (const [pageUrl, listed] of pages) {
     items.push({
       sourceType: "page",
@@ -298,14 +314,7 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
       moduleName: pageModule.get(pageUrl) ?? null,
       // Unknown for module-only pages, which forces a (cheap) re-read.
       version: listed?.updated_at ?? null,
-      load: async () => {
-        const page = await canvasGet<RawPage>(
-          `/api/v1/courses/${courseId}/pages/${encodeURIComponent(pageUrl)}`,
-          {},
-          FRESH,
-        );
-        return [{ location: null, text: htmlToText(page.body ?? "") }];
-      },
+      load: async () => [{ location: null, text: htmlToText(await pageBody(pageUrl)) }],
     });
   }
 
@@ -323,18 +332,31 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
     });
   }
 
-  // Files: the Files tab (when visible) plus files attached to modules.
+  // Files: the Files tab (when visible) plus files linked from modules, the
+  // syllabus, assignments, pages and announcements. Instructors often hide the
+  // Files tab, in which case the links are the only way to find them.
+  state.phase = "Looking for linked files";
+  const scannedPages = await Promise.all(
+    [...pages.entries()].slice(0, MAX_PAGES_SCANNED).map(async ([pageUrl, listed]) => {
+      try {
+        return { title: listed?.title ?? pageUrl.replace(/-/g, " "), body: await pageBody(pageUrl) };
+      } catch (err) {
+        if (isFatal(err)) throw err;
+        return { title: pageUrl, body: "" };
+      }
+    }),
+  );
+  const linked = collectLinkedFiles({
+    modules,
+    syllabusHtml: withSyllabus[0]?.syllabus_body,
+    assignments,
+    pages: scannedPages,
+    announcements,
+  });
   const files = new Map<number, RawFile>();
   for (const f of fileList) files.set(f.id, f);
-  const missingIds = [...fileModule.keys()].filter((id) => !files.has(id));
-  const extra = await Promise.all(
-    missingIds.map((id) =>
-      canvasGet<RawFile>(`/api/v1/courses/${courseId}/files/${id}`, {}, FRESH).catch((err) => {
-        if (isFatal(err)) throw err;
-        return null;
-      }),
-    ),
-  );
+  const missingIds = [...linked.keys()].filter((id) => !files.has(id)).slice(0, MAX_LINKED_FILES);
+  const extra = await Promise.all(missingIds.map((id) => fetchFileMeta(courseId, id, FRESH)));
   for (const f of extra) if (f) files.set(f.id, f);
 
   for (const f of files.values()) {
@@ -347,7 +369,7 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
       canvasId: String(f.id),
       title: name,
       url: `${base}/courses/${courseId}/files/${f.id}`,
-      moduleName: fileModule.get(f.id) ?? null,
+      moduleName: fileModule.get(f.id) ?? linked.get(f.id)?.foundIn ?? null,
       mimeType: f["content-type"] ?? null,
       sizeBytes: size,
       version: f.updated_at ?? f.modified_at ?? null,

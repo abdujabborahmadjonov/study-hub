@@ -123,6 +123,8 @@ export type CourseFile = {
   updatedAt: string | null;
   url: string;
   resource: ResourceMatch | null;
+  /** Where the file was linked from, when the course's Files tab is hidden. */
+  foundIn: string | null;
 };
 
 export type CoursePage = {

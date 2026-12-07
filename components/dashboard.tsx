@@ -137,7 +137,7 @@ function isDone(status: SubmissionStatus) {
   return status === "submitted" || status === "graded" || status === "late" || status === "excused";
 }
 
-function DeadlineRow({ item, now }: { item: Deadline; now: number }) {
+export function DeadlineRow({ item, now, hideCourse }: { item: Deadline; now: number; hideCourse?: boolean }) {
   const due = countdown(item.dueAt, now);
   const status = STATUS_LABEL[item.status];
   const done = isDone(item.status);
@@ -159,8 +159,10 @@ function DeadlineRow({ item, now }: { item: Deadline; now: number }) {
           <span className="line-clamp-1">{item.title}</span>
         </ExternalLink>
         <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
-          {item.courseCode || item.courseName} · {KIND_LABEL[item.kind]}
-          {item.pointsPossible != null && ` · ${formatPoints(item.pointsPossible)}`}
+          {!hideCourse && `${item.courseCode || item.courseName} · `}
+          {KIND_LABEL[item.kind]}
+          {item.pointsPossible != null &&
+            ` · ${item.score != null ? `${Number(item.score.toFixed(2))} / ` : ""}${formatPoints(item.pointsPossible)}`}
           {item.dueAt && ` · ${formatDue(item.dueAt)}`}
         </p>
       </div>

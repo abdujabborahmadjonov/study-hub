@@ -12,7 +12,10 @@ there are no CORS problems.
 ## What you get
 
 - **Active courses** with current grade, and a per-course page with Overview, Modules,
-  Files, Pages and a weighted grade breakdown.
+  Assignments, Files, Pages and a weighted grade breakdown.
+- **Hidden sections handled**: when an instructor turns off Files or Pages for students,
+  the app lists what is linked from modules, the syllabus, assignments, pages and
+  announcements instead, and sync indexes those files too.
 - **Deadlines & to-do feed**: assignments, quizzes and graded discussions from every course
   plus your Canvas To-Do list, sorted by due date, with countdown badges
   ("Due in 2 days", "Overdue by 4 days"), points, submission status and a direct link.
@@ -200,7 +203,7 @@ To start from scratch, stop the app and delete the `data` folder.
 | --- | --- |
 | `GET /api/courses` | Active courses with grades |
 | `GET /api/courses/:id` | Tabs, modules and highlighted resources |
-| `GET /api/courses/:id/files` · `/pages` · `/grades` | Per-course tabs |
+| `GET /api/courses/:id/assignments` · `/files` · `/pages` · `/grades` | Per-course tabs |
 | `GET /api/deadlines` | Unified deadline feed |
 | `GET /api/announcements` | Recent announcements |
 | `GET/POST /api/sync` | Index status / start a sync |
@@ -241,7 +244,7 @@ host, or log in and paste them into Settings.
 | --- | --- |
 | "Canvas rejected the access token" | Token expired, deleted or mistyped. Generate a new one. |
 | "…did not answer like a Canvas server" | `CANVAS_BASE_URL` is the university homepage, not Canvas. Use the address shown while you are inside Canvas. |
-| A course tab says the section is hidden | The instructor disabled Files or Pages for students. Material linked from Modules is still indexed. |
+| Files or Pages says the section is hidden | The instructor disabled it for students. The tab shows what is linked from modules, assignments, pages and announcements; anything not linked anywhere cannot be seen through a student token. |
 | "Canvas is rate-limiting this token" | Wait a minute and press Refresh data. |
 | "The provider does not recognise that model ID" | Typo in the Custom model ID, or your key has no access to that model. |
 | Grade shows "Hidden" | The instructor has hidden totals for that course. |

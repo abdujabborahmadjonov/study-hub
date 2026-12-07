@@ -576,10 +576,77 @@ export async function listRawFiles(courseId: number, opts: FetchOptions = {}) {
   );
 }
 
-export async function getCourseFiles(courseId: number, opts: FetchOptions = {}): Promise<CourseFile[]> {
+/** A section the instructor switched off for students answers 401/403/404. */
+function isHiddenError(err: unknown): boolean {
+  return err instanceof CanvasError && (err.code === "forbidden" || err.code === "not_found");
+}
+
+/** Canvas file ids referenced by links inside rich content (descriptions, pages, syllabus). */
+export function extractFileIds(html: string | null | undefined): number[] {
+  if (!html) return [];
+  const ids = new Set<number>();
+  for (const m of html.matchAll(/\/files\/(\d{1,15})(?!\d)/g)) ids.add(Number(m[1]));
+  return [...ids];
+}
+
+export type LinkedFile = { id: number; foundIn: string; title: string | null };
+
+/**
+ * Files a student can reach without the Files tab: module items plus links in
+ * the syllabus, assignment descriptions, pages and announcements. The first
+ * place a file is found wins.
+ */
+export function collectLinkedFiles(input: {
+  modules: RawModule[];
+  syllabusHtml?: string | null;
+  assignments?: RawAssignment[];
+  pages?: Array<{ title: string; body: string | null | undefined }>;
+  announcements?: RawAnnouncement[];
+}): Map<number, LinkedFile> {
+  const found = new Map<number, LinkedFile>();
+  const add = (id: number, foundIn: string, title: string | null = null) => {
+    if (!found.has(id)) found.set(id, { id, foundIn, title });
+  };
+  for (const m of input.modules) {
+    for (const it of m.items ?? []) {
+      if (it.type === "File" && it.content_id) add(it.content_id, m.name ?? "Module", it.title ?? null);
+    }
+  }
+  for (const id of extractFileIds(input.syllabusHtml)) add(id, "Syllabus");
+  for (const a of input.assignments ?? []) {
+    if (a.published === false) continue;
+    for (const id of extractFileIds(a.description)) add(id, `Assignment: ${a.name ?? "Untitled"}`);
+  }
+  for (const p of input.pages ?? []) {
+    for (const id of extractFileIds(p.body)) add(id, `Page: ${p.title}`);
+  }
+  for (const a of input.announcements ?? []) {
+    for (const id of extractFileIds(a.message)) add(id, `Announcement: ${a.title ?? "Untitled"}`);
+  }
+  return found;
+}
+
+/** Metadata for one file. Works for linked files even when the Files tab is hidden. */
+export async function fetchFileMeta(courseId: number, fileId: number, opts: FetchOptions = {}): Promise<RawFile | null> {
+  for (const path of [`/api/v1/courses/${courseId}/files/${fileId}`, `/api/v1/files/${fileId}`]) {
+    try {
+      return await canvasGet<RawFile>(path, {}, opts);
+    } catch (err) {
+      if (err instanceof CanvasError && isFatal(err)) throw err;
+    }
+  }
+  return null;
+}
+
+const MAX_LINKED_PAGES = 40;
+const MAX_LINKED_FILES = 300;
+
+export async function getCourseFiles(
+  courseId: number,
+  opts: FetchOptions = {},
+): Promise<{ files: CourseFile[]; hidden: boolean }> {
   const base = getCanvasConfig().baseUrl;
-  const raw = await listRawFiles(courseId, opts);
-  return raw.map((f) => {
+  const toFile = (f: RawFile, foundIn: string | null): CourseFile => {
     const name = f.display_name ?? f.filename ?? `File ${f.id}`;
     const contentType = f["content-type"] ?? "";
     return {
@@ -590,8 +657,77 @@ export async function getCourseFiles(courseId: number, opts: FetchOptions = {}):
       updatedAt: f.updated_at ?? f.modified_at ?? null,
       url: `${base}/courses/${courseId}/files/${f.id}`,
       resource: classifyResource({ title: name, contentType }),
+      foundIn,
     };
+  };
+
+  try {
+    const raw = await listRawFiles(courseId, opts);
+    return { files: raw.map((f) => toFile(f, null)), hidden: false };
+  } catch (err) {
+    if (!isHiddenError(err)) throw err;
+  }
+
+  // The Files tab is switched off for students. Canvas still serves the files
+  // the instructor linked, so collect those instead.
+  const [modulesR, courseR, assignmentsR, announcementsR] = await Promise.all([
+    settle([listRawModules(courseId, opts)]),
+    settle([canvasGet<RawCourse>(`/api/v1/courses/${courseId}`, { "include[]": ["syllabus_body"] }, opts)]),
+    settle([listRawAssignments(courseId, opts)]),
+    settle([listRawAnnouncements([courseId], 180, opts)]),
+  ]);
+  const fatal = [...modulesR.errors, ...courseR.errors, ...assignmentsR.errors, ...announcementsR.errors].find(isFatal);
+  if (fatal) throw fatal;
+
+  const modules = modulesR.values[0] ?? [];
+  const pageItems = modules
+    .flatMap((m) => m.items ?? [])
+    .filter((it) => it.type === "Page" && it.page_url)
+    .slice(0, MAX_LINKED_PAGES);
+  const pagesR = await settle(
+    pageItems.map(async (it) => {
+      const page = await canvasGet<RawPage>(
+        `/api/v1/courses/${courseId}/pages/${encodeURIComponent(it.page_url!)}`,
+        {},
+        opts,
+      );
+      return { title: page.title ?? it.title ?? it.page_url!, body: page.body };
+    }),
+  );
+  const pageFatal = pagesR.errors.find(isFatal);
+  if (pageFatal) throw pageFatal;
+
+  const linked = [
+    ...collectLinkedFiles({
+      modules,
+      syllabusHtml: courseR.values[0]?.syllabus_body,
+      assignments: assignmentsR.values[0],
+      pages: pagesR.values,
+      announcements: announcementsR.values[0],
+    }).values(),
+  ].slice(0, MAX_LINKED_FILES);
+
+  const metas = await Promise.all(linked.map((l) => fetchFileMeta(courseId, l.id, opts)));
+  const files: CourseFile[] = [];
+  linked.forEach((l, i) => {
+    const meta = metas[i];
+    if (meta) {
+      files.push(toFile(meta, l.foundIn));
+    } else if (l.title) {
+      // Locked or not yet released: still show the module entry.
+      files.push({
+        id: l.id,
+        name: l.title,
+        contentType: "",
+        size: 0,
+        updatedAt: null,
+        url: `${base}/courses/${courseId}/files/${l.id}`,
+        resource: classifyResource({ title: l.title, contentType: "" }),
+        foundIn: l.foundIn,
+      });
+    }
   });
+  return { files, hidden: true };
 }
 
 export async function listRawPages(courseId: number, opts: FetchOptions = {}) {
@@ -602,16 +738,80 @@ export async function listRawPages(courseId: number, opts: FetchOptions = {}) {
   );
 }
 
-export async function getCoursePages(courseId: number, opts: FetchOptions = {}): Promise<CoursePage[]> {
+export async function getCoursePages(
+  courseId: number,
+  opts: FetchOptions = {},
+): Promise<{ pages: CoursePage[]; hidden: boolean }> {
   const base = getCanvasConfig().baseUrl;
-  const raw = await listRawPages(courseId, opts);
-  return raw.map((p) => ({
-    id: p.url,
-    title: p.title ?? p.url,
-    updatedAt: p.updated_at ?? null,
-    frontPage: !!p.front_page,
-    url: p.html_url ?? `${base}/courses/${courseId}/pages/${p.url}`,
-  }));
+  try {
+    const raw = await listRawPages(courseId, opts);
+    return {
+      hidden: false,
+      pages: raw.map((p) => ({
+        id: p.url,
+        title: p.title ?? p.url,
+        updatedAt: p.updated_at ?? null,
+        frontPage: !!p.front_page,
+        url: p.html_url ?? `${base}/courses/${courseId}/pages/${p.url}`,
+      })),
+    };
+  } catch (err) {
+    if (!isHiddenError(err)) throw err;
+  }
+
+  // Pages index is off: list the pages that modules link to.
+  const modules = await listRawModules(courseId, opts).catch((err) => {
+    if (isHiddenError(err)) return [] as RawModule[];
+    throw err;
+  });
+  const pages = new Map<string, CoursePage>();
+  for (const m of modules) {
+    for (const it of m.items ?? []) {
+      if (it.type !== "Page" || !it.page_url || pages.has(it.page_url)) continue;
+      pages.set(it.page_url, {
+        id: it.page_url,
+        title: it.title ?? it.page_url.replace(/-/g, " "),
+        updatedAt: null,
+        frontPage: false,
+        url: it.html_url ?? `${base}/courses/${courseId}/pages/${it.page_url}`,
+      });
+    }
+  }
+  return { pages: [...pages.values()], hidden: true };
+}
+
+// ---- assignments (one course) ------------------------------------------------------------
+
+/** Every published assignment, quiz and graded discussion in a course, dated or not. */
+export async function getCourseAssignments(courseId: number, opts: FetchOptions = {}): Promise<Deadline[]> {
+  const base = getCanvasConfig().baseUrl;
+  const [raw, courses] = await Promise.all([
+    listRawAssignments(courseId, opts),
+    getActiveCourses(opts).catch(() => [] as CourseSummary[]),
+  ]);
+  const course = courses.find((c) => c.id === courseId);
+  const now = Date.now();
+  return raw
+    .filter((a) => a.published !== false)
+    .map((a) => {
+      const status = submissionStatus(a);
+      const overdue = !!a.due_at && Date.parse(a.due_at) < now;
+      return {
+        id: `assignment-${a.id}`,
+        kind: deadlineKind(a),
+        title: a.name ?? "Untitled",
+        courseId,
+        courseName: course?.name ?? "",
+        courseCode: course?.courseCode ?? "",
+        dueAt: a.due_at ?? null,
+        pointsPossible: a.points_possible ?? null,
+        status: overdue && status === "not_submitted" ? "missing" : status,
+        score: a.submission?.score ?? null,
+        onTodo: false,
+        locked: !!a.locked_for_user,
+        htmlUrl: a.html_url ?? `${base}/courses/${courseId}/assignments/${a.id}`,
+      } satisfies Deadline;
+    });
 }
 
 // ---- grade breakdown ---------------------------------------------------------------------

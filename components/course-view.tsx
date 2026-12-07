@@ -1,24 +1,26 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { courseHue, formatBytes, formatDate, formatDue, formatPercent, formatPoints } from "@/lib/format";
 import type {
   CourseDetail,
   CourseFile,
   CourseModule,
   CoursePage,
+  Deadline,
   GradeBreakdown,
   ModuleItem,
   ResourceLink,
   ResourceMatch,
   SubmissionStatus,
 } from "@/lib/types";
-import { useApi, useApp } from "./app-context";
+import { useApi, useApp, useNow } from "./app-context";
+import { DeadlineRow } from "./dashboard";
 import { ArrowLeftIcon, BookIcon, ChevronIcon, ExternalIcon, FileIcon, SparkIcon } from "./icons";
 import { Badge, Button, Card, EmptyState, ErrorPanel, ExternalLink, SectionTitle, Skeleton, Tabs, cx } from "./ui";
 
-type TabId = "overview" | "modules" | "files" | "pages" | "grades";
+type TabId = "overview" | "modules" | "assignments" | "files" | "pages" | "grades";
 
 const CATEGORY_TONE = {
   textbook: "violet",
@@ -253,58 +255,163 @@ function Modules({ detail }: { detail: CourseDetail }) {
   );
 }
 
-// ---- files & pages -------------------------------------------------------------------
+// ---- assignments ---------------------------------------------------------------------
 
-function Files({ courseId }: { courseId: number }) {
-  const { data, error, loading, reload } = useApi<{ files: CourseFile[] }>(`/api/courses/${courseId}/files`);
+function isFinished(item: Deadline) {
+  return ["submitted", "graded", "late", "excused"].includes(item.status);
+}
+
+function Assignments({ courseId }: { courseId: number }) {
+  const { data, error, loading, reload } = useApi<{ items: Deadline[] }>(`/api/courses/${courseId}/assignments`);
+  const now = useNow();
+
+  const groups = useMemo(() => {
+    const items = data?.items ?? [];
+    const byDue = (a: Deadline, b: Deadline) => Date.parse(a.dueAt ?? "") - Date.parse(b.dueAt ?? "");
+    const open = items.filter((i) => !isFinished(i) && i.status !== "no_submission");
+    const upcoming = open.filter((i) => i.dueAt && Date.parse(i.dueAt) >= now).sort(byDue);
+    const overdue = open.filter((i) => i.dueAt && Date.parse(i.dueAt) < now).sort(byDue);
+    const undated = open.filter((i) => !i.dueAt);
+    const done = items
+      .filter((i) => isFinished(i) || i.status === "no_submission")
+      .sort((a, b) => Date.parse(b.dueAt ?? "0") - Date.parse(a.dueAt ?? "0"));
+    return [
+      { title: "Overdue", items: overdue, tone: "text-red-600 dark:text-red-400" },
+      { title: "Upcoming", items: upcoming, tone: "" },
+      { title: "No due date", items: undated, tone: "" },
+      { title: "Completed and past", items: done, tone: "" },
+    ].filter((g) => g.items.length > 0);
+  }, [data, now]);
+
   if (error && !data) return <ErrorPanel error={error} onRetry={reload} compact />;
   if (loading && !data) return <Skeleton className="h-64" />;
-  const files = data?.files ?? [];
-  if (files.length === 0) return <EmptyState title="No files">Nothing has been uploaded to this course&rsquo;s Files.</EmptyState>;
+  if (groups.length === 0) {
+    return <EmptyState title="No assignments">Nothing has been published for this course yet.</EmptyState>;
+  }
   return (
     <Card className="overflow-hidden">
-      <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
-        {files.map((f) => (
-          <li key={f.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
-            <FileIcon className="shrink-0 text-zinc-400" />
-            <div className="min-w-0 flex-1 basis-48">
-              <ExternalLink href={f.url} showIcon={false} className="text-sm text-zinc-900 hover:underline dark:text-zinc-100">
-                <span className="line-clamp-1">{f.name}</span>
-              </ExternalLink>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                {[formatBytes(f.size), f.updatedAt && `updated ${formatDate(f.updatedAt)}`].filter(Boolean).join(" · ")}
-              </p>
-            </div>
-            {f.resource && <ResourceBadge match={f.resource} />}
-          </li>
-        ))}
-      </ul>
+      {groups.map((group) => (
+        <section key={group.title}>
+          <h3
+            className={cx(
+              "flex items-center justify-between border-b border-zinc-100 bg-zinc-50/70 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400",
+              group.tone,
+            )}
+          >
+            {group.title}
+            <span className="tabular-nums">{group.items.length}</span>
+          </h3>
+          <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
+            {group.items.map((item) => (
+              <DeadlineRow key={item.id} item={item} now={now} hideCourse />
+            ))}
+          </ul>
+        </section>
+      ))}
     </Card>
   );
 }
 
+// ---- files & pages -------------------------------------------------------------------
+
+/** Shown when the instructor has switched a Canvas section off for students. */
+function HiddenNote({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+      {children}
+    </p>
+  );
+}
+
+function Files({ courseId }: { courseId: number }) {
+  const { data, error, loading, reload } = useApi<{ files: CourseFile[]; hidden: boolean }>(
+    `/api/courses/${courseId}/files`,
+  );
+  if (error && !data) return <ErrorPanel error={error} onRetry={reload} compact />;
+  if (loading && !data) return <Skeleton className="h-64" />;
+  const files = data?.files ?? [];
+  const hidden = !!data?.hidden;
+  if (files.length === 0) {
+    return (
+      <EmptyState title={hidden ? "Files section is turned off" : "No files"}>
+        {hidden
+          ? "Your instructor has hidden Files for this course, and no files are linked from its modules, assignments, pages or announcements. Check the Modules tab for external links."
+          : "Nothing has been uploaded to this course’s Files."}
+      </EmptyState>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {hidden && (
+        <HiddenNote>
+          Your instructor has hidden the Files section for this course, so Canvas will not list everything. These are
+          the files linked from modules, the syllabus, assignments, pages and announcements.
+        </HiddenNote>
+      )}
+      <Card className="overflow-hidden">
+        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
+          {files.map((f) => (
+            <li key={f.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
+              <FileIcon className="shrink-0 text-zinc-400" />
+              <div className="min-w-0 flex-1 basis-48">
+                <ExternalLink href={f.url} showIcon={false} className="text-sm text-zinc-900 hover:underline dark:text-zinc-100">
+                  <span className="line-clamp-1">{f.name}</span>
+                </ExternalLink>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {[f.size > 0 && formatBytes(f.size), f.updatedAt && `updated ${formatDate(f.updatedAt)}`, f.foundIn]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              </div>
+              {f.resource && <ResourceBadge match={f.resource} />}
+            </li>
+          ))}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
 function Pages({ courseId }: { courseId: number }) {
-  const { data, error, loading, reload } = useApi<{ pages: CoursePage[] }>(`/api/courses/${courseId}/pages`);
+  const { data, error, loading, reload } = useApi<{ pages: CoursePage[]; hidden: boolean }>(
+    `/api/courses/${courseId}/pages`,
+  );
   if (error && !data) return <ErrorPanel error={error} onRetry={reload} compact />;
   if (loading && !data) return <Skeleton className="h-64" />;
   const pages = data?.pages ?? [];
-  if (pages.length === 0) return <EmptyState title="No pages">This course has no published pages.</EmptyState>;
+  const hidden = !!data?.hidden;
+  if (pages.length === 0) {
+    return (
+      <EmptyState title={hidden ? "Pages section is turned off" : "No pages"}>
+        {hidden
+          ? "Your instructor has hidden Pages for this course and no modules link to a page."
+          : "This course has no published pages."}
+      </EmptyState>
+    );
+  }
   return (
-    <Card className="overflow-hidden">
-      <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
-        {pages.map((p) => (
-          <li key={p.id} className="flex items-center gap-3 px-4 py-2.5">
-            <div className="min-w-0 flex-1">
-              <ExternalLink href={p.url} showIcon={false} className="text-sm text-zinc-900 hover:underline dark:text-zinc-100">
-                <span className="line-clamp-1">{p.title}</span>
-              </ExternalLink>
-              {p.updatedAt && <p className="text-xs text-zinc-500 dark:text-zinc-400">Updated {formatDate(p.updatedAt)}</p>}
-            </div>
-            {p.frontPage && <Badge tone="blue">Front page</Badge>}
-          </li>
-        ))}
-      </ul>
-    </Card>
+    <div className="space-y-3">
+      {hidden && (
+        <HiddenNote>
+          Your instructor has hidden the Pages section for this course. These are the pages linked from its modules.
+        </HiddenNote>
+      )}
+      <Card className="overflow-hidden">
+        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
+          {pages.map((p) => (
+            <li key={p.id} className="flex items-center gap-3 px-4 py-2.5">
+              <div className="min-w-0 flex-1">
+                <ExternalLink href={p.url} showIcon={false} className="text-sm text-zinc-900 hover:underline dark:text-zinc-100">
+                  <span className="line-clamp-1">{p.title}</span>
+                </ExternalLink>
+                {p.updatedAt && <p className="text-xs text-zinc-500 dark:text-zinc-400">Updated {formatDate(p.updatedAt)}</p>}
+              </div>
+              {p.frontPage && <Badge tone="blue">Front page</Badge>}
+            </li>
+          ))}
+        </ul>
+      </Card>
+    </div>
   );
 }
 
@@ -481,6 +588,7 @@ export function CourseView({ courseId }: { courseId: number }) {
             tabs={[
               { id: "overview", label: "Overview" },
               { id: "modules", label: "Modules", count: data.modules.length },
+              { id: "assignments", label: "Assignments" },
               { id: "files", label: "Files" },
               { id: "pages", label: "Pages" },
               { id: "grades", label: "Grades" },
@@ -489,6 +597,7 @@ export function CourseView({ courseId }: { courseId: number }) {
 
           {tab === "overview" && <Overview detail={data} />}
           {tab === "modules" && <Modules detail={data} />}
+          {tab === "assignments" && <Assignments courseId={courseId} />}
           {tab === "files" && <Files courseId={courseId} />}
           {tab === "pages" && <Pages courseId={courseId} />}
           {tab === "grades" && <Grades courseId={courseId} />}
