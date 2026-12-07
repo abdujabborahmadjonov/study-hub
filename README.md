@@ -14,8 +14,12 @@ there are no CORS problems.
 - **Active courses** with current grade, and a per-course page with Overview, Modules,
   Assignments, Files, Pages and a weighted grade breakdown.
 - **Hidden sections handled**: when an instructor turns off Files or Pages for students,
-  the app lists what is linked from modules, the syllabus, assignments, pages and
-  announcements instead, and sync indexes those files too.
+  the app opens the modules, home page, syllabus, pages (following links from page to
+  page), assignments, quizzes, discussions and announcements, and lists every file they
+  link to. Sync indexes those files too.
+- **Teach me**: every readable file has a **Teach me** button. The tutor reads the whole
+  file (PDFs are sent as PDFs, so formulas, figures and handwriting are seen) and teaches
+  it part by part with check questions. Each course shows how many files you have studied.
 - **Deadlines & to-do feed**: assignments, quizzes and graded discussions from every course
   plus your Canvas To-Do list, sorted by due date, with countdown badges
   ("Due in 2 days", "Overdue by 4 days"), points, submission status and a direct link.
@@ -138,6 +142,29 @@ something, or use a quick action.
 
 Your upcoming deadlines are added to every question, so study plans use real due dates.
 
+### Teach me a file
+
+Open a course → **Files** (or **Modules**) and press **Teach me** next to a file. The AI
+Tutor opens a lesson on that file:
+
+- The model gets the **whole file**, not a few matching passages. PDFs up to 100 pages and
+  20 MB are attached as PDFs, so equations, diagrams and scanned or handwritten notes are
+  read directly. Longer PDFs fall back to their extracted text. Word, PowerPoint and text
+  files are sent as text; PNG, JPEG, GIF and WebP images are sent as images.
+- It starts with a roadmap of the file, then teaches one part at a time: definitions and
+  theorems exactly as written, worked examples, and two or three check questions before
+  moving on. Maths is rendered properly.
+- Buttons under the chat: **Continue**, **Explain that more simply**, **Practice problems**,
+  **Quiz me on this file**, **Summary sheet**.
+- **Mark studied** records the file as done. The Files tab shows "X of N files studied"
+  and a **Teach me the next file** button. A lesson you leave is saved; **Continue lesson**
+  reopens it where you stopped.
+
+Lessons do not need a sync first: the file is fetched from Canvas when the lesson starts.
+Because the whole file is sent with every message, a lesson uses more tokens than a normal
+question. With Claude models the file is cached between messages, which makes follow-up
+turns much cheaper.
+
 ## How it works
 
 ### Canvas
@@ -181,6 +208,7 @@ SQLite, through [Drizzle ORM](https://orm.drizzle.team). The schema is in
 | `chunks` | Passages of each document, with location (page or slide) and an optional embedding. |
 | `chunks_fts` | FTS5 full-text index over `chunks`, kept in step by triggers. |
 | `conversations`, `messages` | Saved chats, including the sources each answer used. |
+| `lessons` | One row per file you started or finished with **Teach me**: status and the chat it belongs to. |
 | `sync_runs` | History of sync runs. |
 
 To look inside:
@@ -207,7 +235,8 @@ To start from scratch, stop the app and delete the `data` folder.
 | `GET /api/deadlines` | Unified deadline feed |
 | `GET /api/announcements` | Recent announcements |
 | `GET/POST /api/sync` | Index status / start a sync |
-| `POST /api/chat` | Streaming chat with retrieval |
+| `POST /api/chat` | Streaming chat with retrieval, or a lesson when a file is given as `focus` |
+| `GET/PUT /api/courses/:id/lessons` | Lesson progress / mark a file studied |
 | `GET/DELETE /api/conversations[/:id]` | Chat history |
 | `GET/PUT /api/settings` | Masked settings / save |
 | `POST /api/auth/login` · `/logout` | Login when `APP_PASSWORD` is set |
@@ -244,7 +273,9 @@ host, or log in and paste them into Settings.
 | --- | --- |
 | "Canvas rejected the access token" | Token expired, deleted or mistyped. Generate a new one. |
 | "…did not answer like a Canvas server" | `CANVAS_BASE_URL` is the university homepage, not Canvas. Use the address shown while you are inside Canvas. |
-| Files or Pages says the section is hidden | The instructor disabled it for students. The tab shows what is linked from modules, assignments, pages and announcements; anything not linked anywhere cannot be seen through a student token. |
+| Files or Pages says the section is hidden | The instructor disabled it for students. The tab shows every file found by opening modules, the home page, pages, assignments, quizzes, discussions and announcements; a file that is not linked anywhere cannot be seen through a student token. |
+| A file has no **Teach me** button | It is a type the tutor cannot read (video, audio, archive), or it is locked. |
+| "…above the 25 MB limit" when starting a lesson | Raise **Skip files larger than** in Settings. Scanned PDFs over 100 pages need to be split. |
 | "Canvas is rate-limiting this token" | Wait a minute and press Refresh data. |
 | "The provider does not recognise that model ID" | Typo in the Custom model ID, or your key has no access to that model. |
 | Grade shows "Hidden" | The instructor has hidden totals for that course. |

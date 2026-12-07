@@ -116,6 +116,25 @@ export const messages = sqliteTable(
   (t) => [index("messages_conversation_idx").on(t.conversationId, t.ordinal)],
 );
 
+/** One row per course file the student has started (or finished) a lesson on. */
+export const lessons = sqliteTable(
+  "lessons",
+  {
+    /** `${courseId}:${fileId}` */
+    id: text("id").primaryKey(),
+    courseId: integer("course_id").notNull(),
+    fileId: integer("file_id").notNull(),
+    title: text("title").notNull(),
+    /** The chat the lesson runs in; null if that chat was deleted. */
+    conversationId: text("conversation_id"),
+    /** in_progress | done */
+    status: text("status").notNull().default("in_progress"),
+    startedAt: integer("started_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("lessons_course_idx").on(t.courseId), index("lessons_conversation_idx").on(t.conversationId)],
+);
+
 /** History of "Sync & Index" runs. */
 export const syncRuns = sqliteTable("sync_runs", {
   id: integer("id").primaryKey({ autoIncrement: true }),

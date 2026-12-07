@@ -10,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { ApiErrorBody } from "@/lib/types";
+import type { ApiErrorBody, ChatFocus } from "@/lib/types";
 
 // ---- fetch helpers ---------------------------------------------------------------
 
@@ -71,12 +71,23 @@ type AppState = {
   pendingPrompt: string | null;
   consumePrompt: () => string | null;
 
+  /** "Teach me this file": opens the chat as a lesson on one course file. */
+  teachFile: (focus: ChatFocus, conversationId?: string | null) => void;
+  teachRequest: TeachRequest | null;
+  consumeTeach: () => TeachRequest | null;
+  /** Bumped after a lesson turn or a progress change, so file lists refresh their marks. */
+  lessonVersion: number;
+  bumpLessons: () => void;
+
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
   /** Bumped when settings are saved, so key-dependent UI re-reads its status. */
   settingsVersion: number;
   bumpSettings: () => void;
 };
+
+/** `conversationId` resumes an existing lesson instead of starting a new one. */
+export type TeachRequest = { focus: ChatFocus; conversationId: string | null };
 
 const AppContext = createContext<AppState | null>(null);
 
@@ -90,6 +101,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsVersion, setSettingsVersion] = useState(0);
   const promptRef = useRef<string | null>(null);
+  const [teachRequest, setTeachRequest] = useState<TeachRequest | null>(null);
+  const teachRef = useRef<TeachRequest | null>(null);
+  const [lessonVersion, setLessonVersion] = useState(0);
 
   const refresh = useCallback(() => setRefreshVersion((v) => v + 1), []);
   const trackPending = useCallback((delta: number) => setPending((n) => Math.max(0, n + delta)), []);
@@ -107,6 +121,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     setChatOpen(true);
   }, []);
+
+  const teachFile = useCallback((focus: ChatFocus, conversationId: string | null = null) => {
+    const request = { focus, conversationId };
+    teachRef.current = request;
+    setTeachRequest(request);
+    setChatCourse(String(focus.courseId));
+    setChatOpen(true);
+  }, []);
+
+  const consumeTeach = useCallback(() => {
+    const request = teachRef.current;
+    teachRef.current = null;
+    setTeachRequest(null);
+    return request;
+  }, []);
+
+  const bumpLessons = useCallback(() => setLessonVersion((v) => v + 1), []);
 
   const consumePrompt = useCallback(() => {
     const prompt = promptRef.current;
@@ -130,6 +161,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       askAi,
       pendingPrompt,
       consumePrompt,
+      teachFile,
+      teachRequest,
+      consumeTeach,
+      lessonVersion,
+      bumpLessons,
       settingsOpen,
       setSettingsOpen,
       settingsVersion,
@@ -147,6 +183,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       askAi,
       pendingPrompt,
       consumePrompt,
+      teachFile,
+      teachRequest,
+      consumeTeach,
+      lessonVersion,
+      bumpLessons,
       settingsOpen,
       settingsVersion,
       bumpSettings,

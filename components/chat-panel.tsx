@@ -4,10 +4,14 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import "katex/dist/katex.min.css";
 import { timeAgo } from "@/lib/format";
 import { DEFAULT_MODEL, MODEL_ID_PATTERN, MODEL_PRESETS, PROVIDER_LABELS, modelLabel } from "@/lib/models";
 import type {
+  ChatFocus,
   ChatMetadata,
   CitedSource,
   ConversationSummary,
@@ -19,7 +23,7 @@ import type {
   SyncResponse,
 } from "@/lib/types";
 import { ApiError, fetchJson, sendJson, useApi, useApp, useNow } from "./app-context";
-import { CloseIcon, HistoryIcon, PlusIcon, SendIcon, SparkIcon, StopIcon, TrashIcon } from "./icons";
+import { BookIcon, CheckIcon, CloseIcon, HistoryIcon, PlusIcon, SendIcon, SparkIcon, StopIcon, TrashIcon } from "./icons";
 import { Badge, Button, ExternalLink, Spinner, cx, inputClass, selectClass } from "./ui";
 
 type ChatMessage = UIMessage<ChatMetadata>;
@@ -167,12 +171,20 @@ function linkCitations(text: string, sources: CitedSource[] | undefined): string
   });
 }
 
+/** Models sometimes write \\( … \\) and \\[ … \\]; the Markdown math plugin expects dollar signs. */
+function normalizeMath(text: string): string {
+  return text
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => `\n$$\n${body.trim()}\n$$\n`)
+    .replace(/\\\(([\s\S]+?)\\\)/g, (_, body: string) => `$${body.trim()}$`);
+}
+
 function AssistantText({ text, sources }: { text: string; sources?: CitedSource[] }) {
-  const content = useMemo(() => linkCitations(text, sources), [text, sources]);
+  const content = useMemo(() => linkCitations(normalizeMath(text), sources), [text, sources]);
   return (
     <div className="prose-chat">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
         components={{
           a: ({ href, title, children }) => {
             const isCite = typeof title === "string" && title.startsWith("cite:");
@@ -270,6 +282,7 @@ function MessageBubble({ message, streaming }: { message: ChatMessage; streaming
           {meta.retrieval === "hybrid" && " · keyword + semantic search"}
           {meta.retrieval === "keyword" && " · keyword search"}
           {meta.retrieval === "none" && " · no course material matched"}
+          {meta.retrieval === "lesson" && " · read the whole file"}
         </p>
       )}
     </div>
@@ -396,6 +409,43 @@ function QuickActions({
   );
 }
 
+const LESSON_ACTIONS = [
+  { label: "Continue", prompt: "Continue with the next part." },
+  { label: "Explain that more simply", prompt: "Explain that last part again, more simply and with another example." },
+  { label: "Practice problems", prompt: "Give me practice problems on what we have covered so far, one at a time, and check my answers." },
+  { label: "Quiz me on this file", prompt: "Quiz me on this whole file, one question at a time." },
+  { label: "Summary sheet", prompt: "Make a one-page summary sheet of this file: key definitions, formulas and methods." },
+];
+
+function LessonActions({ disabled, onSend }: { disabled: boolean; onSend: (text: string) => void }) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {LESSON_ACTIONS.map((a) => (
+        <button
+          key={a.label}
+          type="button"
+          disabled={disabled}
+          onClick={() => onSend(a.prompt)}
+          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-emerald-400 hover:text-emerald-700 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-emerald-600 dark:hover:text-emerald-300"
+        >
+          {a.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** The API answers errors as JSON; show the message, not the raw body. */
+function readableError(error: Error): string {
+  try {
+    const parsed = JSON.parse(error.message) as { error?: { message?: string } };
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    // plain text already
+  }
+  return error.message || "The request failed.";
+}
+
 // ---- one conversation ----------------------------------------------------------------
 
 function ChatSession({
@@ -408,10 +458,16 @@ function ChatSession({
   canSend,
   blockedReason,
   indexEmpty,
+  focus,
+  autoPrompt,
   onFinished,
 }: {
   id: string;
   initialMessages: ChatMessage[];
+  /** Set when this chat is a lesson on one file. */
+  focus: ChatFocus | null;
+  /** Sent once when the chat opens (used to start a lesson). */
+  autoPrompt: string | null;
   provider: Provider;
   modelId: string;
   courseScope: string;
@@ -440,20 +496,44 @@ function ChatSession({
       const trimmed = text.trim();
       if (!trimmed || busy || !canSend) return;
       clearError();
-      void sendMessage({ text: trimmed }, { body: { provider, model: modelId, courseId: courseScope } });
+      void sendMessage(
+        { text: trimmed },
+        {
+          body: {
+            provider,
+            model: modelId,
+            courseId: courseScope,
+            focus: focus ? { courseId: focus.courseId, fileId: focus.fileId } : undefined,
+          },
+        },
+      );
       setInput("");
     },
-    [busy, canSend, clearError, sendMessage, provider, modelId, courseScope],
+    [busy, canSend, clearError, sendMessage, provider, modelId, courseScope, focus],
   );
+
+  // Start a lesson as soon as its chat opens. Without an API key, leave the prompt in the box.
+  // Deferred by a tick: useChat stops its request when the component unmounts, and React's
+  // development double-mount would otherwise cancel a message sent straight from this effect.
+  const autoSent = useRef(false);
+  useEffect(() => {
+    if (!autoPrompt || autoSent.current) return;
+    const timer = setTimeout(() => {
+      autoSent.current = true;
+      if (canSend) send(autoPrompt);
+      else setInput(autoPrompt);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [autoPrompt, canSend, send]);
 
   // A prompt handed over from elsewhere in the app ("Quiz me" on a module, etc.).
   useEffect(() => {
-    if (!chatOpen || !pendingPrompt) return;
+    if (!chatOpen || !pendingPrompt || focus) return;
     const prompt = consumePrompt();
     if (!prompt) return;
     if (canSend && !busy) send(prompt);
     else setInput(prompt);
-  }, [chatOpen, pendingPrompt, consumePrompt, canSend, busy, send]);
+  }, [chatOpen, pendingPrompt, consumePrompt, canSend, busy, send, focus]);
 
   // Follow the answer as it streams.
   useEffect(() => {
@@ -477,12 +557,15 @@ function ChatSession({
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
               <SparkIcon size={20} />
             </div>
-            <h3 className="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-100">Ask about your courses</h3>
+            <h3 className="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              {focus ? "Lesson on this file" : "Ask about your courses"}
+            </h3>
             <p className="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-              Answers are grounded in your synced lecture files, pages, assignments and announcements, with citations
-              you can open in Canvas.
+              {focus
+                ? "The tutor reads the whole file and teaches it part by part, with check questions along the way."
+                : "Answers are grounded in your synced lecture files, pages, assignments and announcements, with citations you can open in Canvas."}
             </p>
-            {indexEmpty && (
+            {indexEmpty && !focus && (
               <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
                 Nothing is indexed yet. Run <strong>Sync &amp; Index Course Data</strong> from the top bar so the tutor
                 can read your course material.
@@ -496,24 +579,28 @@ function ChatSession({
         )}
         {waitingForFirstToken && (
           <div className="flex items-center gap-2 text-xs text-zinc-500">
-            <Spinner className="h-3 w-3" /> Searching your course material…
+            <Spinner className="h-3 w-3" /> {focus ? "Reading the file…" : "Searching your course material…"}
           </div>
         )}
         {error && (
           <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
-            {error.message || "The request failed."}
+            {readableError(error)}
           </div>
         )}
       </div>
 
       <div className="space-y-2 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
-        <QuickActions
-          courseScope={courseScope}
-          courseLabel={courseLabel}
-          disabled={busy || !canSend}
-          onSend={send}
-          onPrefill={prefill}
-        />
+        {focus ? (
+          <LessonActions disabled={busy || !canSend} onSend={send} />
+        ) : (
+          <QuickActions
+            courseScope={courseScope}
+            courseLabel={courseLabel}
+            disabled={busy || !canSend}
+            onSend={send}
+            onPrefill={prefill}
+          />
+        )}
         {blockedReason && <p className="text-xs text-amber-700 dark:text-amber-400">{blockedReason}</p>}
         <form
           className="flex items-end gap-2"
@@ -533,7 +620,13 @@ function ChatSession({
                 send(input);
               }
             }}
-            placeholder={courseLabel ? `Ask about ${courseLabel}…` : "Ask about any of your courses…"}
+            placeholder={
+              focus
+                ? "Answer, or ask about this file…"
+                : courseLabel
+                  ? `Ask about ${courseLabel}…`
+                  : "Ask about any of your courses…"
+            }
             aria-label="Message"
             className={cx(inputClass, "max-h-40 min-h-[2.75rem] resize-none")}
           />
@@ -560,8 +653,25 @@ function ChatSession({
 
 // ---- panel ---------------------------------------------------------------------------
 
+type Session = { id: string; messages: ChatMessage[]; focus: ChatFocus | null; autoPrompt: string | null };
+
+function freshSession(id: string = newId()): Session {
+  return { id, messages: [], focus: null, autoPrompt: null };
+}
+
 export function ChatPanel() {
-  const { chatOpen, setChatOpen, chatCourse, setChatCourse, settingsVersion, setSettingsOpen } = useApp();
+  const {
+    chatOpen,
+    setChatOpen,
+    chatCourse,
+    setChatCourse,
+    settingsVersion,
+    setSettingsOpen,
+    teachRequest,
+    consumeTeach,
+    lessonVersion,
+    bumpLessons,
+  } = useApp();
   const now = useNow();
 
   const [providers, setProviders] = useState<Record<Provider, boolean>>();
@@ -569,14 +679,15 @@ export function ChatPanel() {
   const [indexEmpty, setIndexEmpty] = useState(false);
   const [history, setHistory] = useState<ConversationSummary[]>([]);
   const [showHistory, setShowHistory] = useState(false);
-  const [session, setSession] = useState<{ id: string; messages: ChatMessage[] }>(() => ({ id: "pending", messages: [] }));
+  const [session, setSession] = useState<Session>(() => freshSession("pending"));
+  const [lessonDone, setLessonDone] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const { choice, update, modelId } = useModelChoice(providers);
 
   // A fresh conversation id, created on the client to avoid hydration mismatches.
   useEffect(() => {
-    setSession((s) => (s.id === "pending" ? { id: newId(), messages: [] } : s));
+    setSession((s) => (s.id === "pending" ? freshSession() : s));
   }, []);
 
   const loadHistory = useCallback(() => {
@@ -600,24 +711,81 @@ export function ChatPanel() {
     loadHistory();
   }, [chatOpen, settingsVersion, loadHistory]);
 
-  const openConversation = async (id: string) => {
-    setLoadError(null);
-    try {
-      const data = await fetchJson<{ conversation: ConversationSummary; messages: ChatMessage[] }>(
-        `/api/conversations/${id}`,
-      );
-      setSession({ id, messages: data.messages });
-      setChatCourse(data.conversation.courseScope);
-      setShowHistory(false);
-    } catch (err) {
-      setLoadError(err instanceof ApiError ? err.message : "Could not open that conversation.");
+  const openConversation = useCallback(
+    async (id: string): Promise<boolean> => {
+      setLoadError(null);
+      try {
+        const data = await fetchJson<{
+          conversation: ConversationSummary;
+          messages: ChatMessage[];
+          focus: ChatFocus | null;
+        }>(`/api/conversations/${id}`);
+        setSession({ id, messages: data.messages, focus: data.focus, autoPrompt: null });
+        setChatCourse(data.conversation.courseScope);
+        setShowHistory(false);
+        return true;
+      } catch (err) {
+        setLoadError(err instanceof ApiError ? err.message : "Could not open that conversation.");
+        return false;
+      }
+    },
+    [setChatCourse],
+  );
+
+  // "Teach me this file" from a course page: resume its lesson, or start a new one.
+  useEffect(() => {
+    if (!chatOpen || !teachRequest) return;
+    const request = consumeTeach();
+    if (!request) return;
+    const startNew = () =>
+      setSession({
+        id: newId(),
+        messages: [],
+        focus: request.focus,
+        autoPrompt: "Teach me this file from the beginning.",
+      });
+    setShowHistory(false);
+    if (request.conversationId) {
+      void openConversation(request.conversationId).then((ok) => {
+        if (!ok) startNew();
+      });
+    } else {
+      startNew();
     }
+  }, [chatOpen, teachRequest, consumeTeach, openConversation]);
+
+  // Whether the open lesson's file is already marked as studied.
+  const focus = session.focus;
+  useEffect(() => {
+    if (!focus) return;
+    let cancelled = false;
+    fetchJson<{ lessons: Array<{ fileId: number; status: string }> }>(`/api/courses/${focus.courseId}/lessons`)
+      .then((d) => {
+        if (!cancelled) setLessonDone(d.lessons.some((l) => l.fileId === focus.fileId && l.status === "done"));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [focus, lessonVersion]);
+
+  const toggleLessonDone = async () => {
+    if (!focus) return;
+    const next = !lessonDone;
+    setLessonDone(next);
+    await sendJson(`/api/courses/${focus.courseId}/lessons`, "PUT", {
+      fileId: focus.fileId,
+      name: focus.name,
+      done: next,
+    }).catch(() => setLessonDone(!next));
+    bumpLessons();
   };
 
   const removeConversation = async (id: string) => {
     await sendJson(`/api/conversations/${id}`, "DELETE").catch(() => {});
-    if (id === session.id) setSession({ id: newId(), messages: [] });
+    if (id === session.id) setSession(freshSession());
     loadHistory();
+    bumpLessons();
   };
 
   const courseLabel = useMemo(() => {
@@ -652,7 +820,7 @@ export function ChatPanel() {
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => { setSession({ id: newId(), messages: [] }); setShowHistory(false); }}
+              onClick={() => { setSession(freshSession()); setShowHistory(false); }}
               title="New chat"
             >
               <PlusIcon size={14} /> New
@@ -668,7 +836,22 @@ export function ChatPanel() {
 
         <ModelPicker choice={choice} onChange={update} providers={providers} />
 
-        <div className="flex items-center gap-2">
+        {focus && (
+          <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
+            <BookIcon size={14} className="shrink-0" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-[10px] font-semibold uppercase tracking-wide opacity-70">Lesson</span>
+              <span className="block truncate font-medium" title={focus.name}>
+                {focus.name}
+              </span>
+            </span>
+            <Button size="sm" variant={lessonDone ? "primary" : "secondary"} onClick={toggleLessonDone} aria-pressed={lessonDone}>
+              <CheckIcon size={13} /> {lessonDone ? "Studied" : "Mark studied"}
+            </Button>
+          </div>
+        )}
+
+        <div className={cx("flex items-center gap-2", focus && "hidden")}>
           <label htmlFor="chat-scope" className="shrink-0 text-xs text-zinc-500">
             Context
           </label>
@@ -741,7 +924,12 @@ export function ChatPanel() {
             canSend={!blockedReason}
             blockedReason={blockedReason}
             indexEmpty={indexEmpty}
-            onFinished={loadHistory}
+            focus={session.focus}
+            autoPrompt={session.autoPrompt}
+            onFinished={() => {
+              loadHistory();
+              if (session.focus) bumpLessons();
+            }}
           />
         </div>
       )}

@@ -2,8 +2,9 @@ import "server-only";
 
 import { asc, desc, eq } from "drizzle-orm";
 import type { UIMessage } from "ai";
-import type { ChatMetadata, ConversationSummary } from "@/lib/types";
+import type { ChatFocus, ChatMetadata, ConversationSummary } from "@/lib/types";
 import { getDb, schema } from "./db";
+import { detachLessonConversation, lessonForConversation } from "./lesson";
 
 export type ChatMessage = UIMessage<ChatMetadata>;
 
@@ -30,7 +31,9 @@ export function listConversations(): ConversationSummary[] {
     .all();
 }
 
-export function loadConversation(id: string): { conversation: ConversationSummary; messages: ChatMessage[] } | null {
+export function loadConversation(
+  id: string,
+): { conversation: ConversationSummary; messages: ChatMessage[]; focus: ChatFocus | null } | null {
   const db = getDb();
   const conversation = db.select().from(schema.conversations).where(eq(schema.conversations.id, id)).get();
   if (!conversation) return null;
@@ -41,6 +44,7 @@ export function loadConversation(id: string): { conversation: ConversationSummar
     .orderBy(asc(schema.messages.ordinal))
     .all();
   return {
+    focus: lessonForConversation(id),
     conversation: {
       id: conversation.id,
       title: conversation.title,
@@ -62,11 +66,13 @@ export function saveConversation(input: {
   courseScope: string;
   provider: string;
   model: string;
+  /** Overrides the default title (the first question). */
+  title?: string;
 }) {
   const db = getDb();
   const now = Date.now();
   const firstUser = input.messages.find((m) => m.role === "user");
-  const titleText = firstUser ? messageText(firstUser).replace(/\s+/g, " ") : "";
+  const titleText = (input.title ?? (firstUser ? messageText(firstUser) : "")).replace(/\s+/g, " ");
   const title = titleText ? (titleText.length > 70 ? `${titleText.slice(0, 70)}…` : titleText) : "New chat";
 
   db.transaction((tx) => {
@@ -109,6 +115,7 @@ export function saveConversation(input: {
 
 export function deleteConversation(id: string) {
   const db = getDb();
+  detachLessonConversation(id);
   db.transaction((tx) => {
     tx.delete(schema.messages).where(eq(schema.messages.conversationId, id)).run();
     tx.delete(schema.conversations).where(eq(schema.conversations.id, id)).run();

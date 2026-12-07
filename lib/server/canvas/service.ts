@@ -18,6 +18,7 @@ import type {
   ResourceLink,
   SubmissionStatus,
 } from "@/lib/types";
+import { detectFileKind } from "../sync/extract";
 import { htmlToText } from "../text";
 import { CanvasError, canvasGet, canvasList, getCanvasConfig, type FetchOptions } from "./client";
 
@@ -161,6 +162,9 @@ export type RawPage = {
   html_url?: string;
   locked_for_user?: boolean;
 };
+
+export type RawDiscussion = { id: number; title?: string; message?: string | null; html_url?: string };
+export type RawQuiz = { id: number; title?: string; description?: string | null; html_url?: string };
 
 type RawAssignmentGroup = {
   id: number;
@@ -465,6 +469,7 @@ function toModuleItem(item: RawModuleItem): ModuleItem {
     dueAt: item.content_details?.due_at ?? null,
     pointsPossible: item.content_details?.points_possible ?? null,
     completed: item.completion_requirement?.completed ?? null,
+    fileId: type === "File" ? item.content_id ?? null : null,
     resource:
       type === "SubHeader"
         ? null
@@ -589,6 +594,35 @@ export function extractFileIds(html: string | null | undefined): number[] {
   return [...ids];
 }
 
+/** Slugs of wiki pages in this course that a piece of rich content links to. */
+export function extractPageSlugs(html: string | null | undefined, courseId: number): string[] {
+  if (!html) return [];
+  const slugs = new Set<string>();
+  const pattern = new RegExp(`/courses/${courseId}/pages/([^"'?#/\\s<>]+)`, "g");
+  for (const m of html.matchAll(pattern)) {
+    try {
+      slugs.add(decodeURIComponent(m[1]));
+    } catch {
+      slugs.add(m[1]);
+    }
+  }
+  return [...slugs];
+}
+
+/** Discussion topics (announcements are a separate listing). */
+export async function listRawDiscussions(courseId: number, opts: FetchOptions = {}) {
+  return canvasList<RawDiscussion>(`/api/v1/courses/${courseId}/discussion_topics`, {}, opts);
+}
+
+export async function listRawQuizzes(courseId: number, opts: FetchOptions = {}) {
+  return canvasList<RawQuiz>(`/api/v1/courses/${courseId}/quizzes`, {}, opts);
+}
+
+/** The course home page, which is readable even when the Pages index is hidden. */
+export async function getRawFrontPage(courseId: number, opts: FetchOptions = {}) {
+  return canvasGet<RawPage>(`/api/v1/courses/${courseId}/front_page`, {}, opts);
+}
+
 export type LinkedFile = { id: number; foundIn: string; title: string | null };
 
 /**
@@ -602,6 +636,8 @@ export function collectLinkedFiles(input: {
   assignments?: RawAssignment[];
   pages?: Array<{ title: string; body: string | null | undefined }>;
   announcements?: RawAnnouncement[];
+  discussions?: RawDiscussion[];
+  quizzes?: RawQuiz[];
 }): Map<number, LinkedFile> {
   const found = new Map<number, LinkedFile>();
   const add = (id: number, foundIn: string, title: string | null = null) => {
@@ -610,6 +646,10 @@ export function collectLinkedFiles(input: {
   for (const m of input.modules) {
     for (const it of m.items ?? []) {
       if (it.type === "File" && it.content_id) add(it.content_id, m.name ?? "Module", it.title ?? null);
+      // "External URL" items sometimes point straight at a Canvas file.
+      if (it.type === "ExternalUrl") {
+        for (const id of extractFileIds(it.external_url)) add(id, m.name ?? "Module", it.title ?? null);
+      }
     }
   }
   for (const id of extractFileIds(input.syllabusHtml)) add(id, "Syllabus");
@@ -622,6 +662,12 @@ export function collectLinkedFiles(input: {
   }
   for (const a of input.announcements ?? []) {
     for (const id of extractFileIds(a.message)) add(id, `Announcement: ${a.title ?? "Untitled"}`);
+  }
+  for (const d of input.discussions ?? []) {
+    for (const id of extractFileIds(d.message)) add(id, `Discussion: ${d.title ?? "Untitled"}`);
+  }
+  for (const q of input.quizzes ?? []) {
+    for (const id of extractFileIds(q.description)) add(id, `Quiz: ${q.title ?? "Untitled"}`);
   }
   return found;
 }
@@ -638,8 +684,62 @@ export async function fetchFileMeta(courseId: number, fileId: number, opts: Fetc
   return null;
 }
 
+/** File types a lesson can read: documents with text, and common images. */
+function canTeach(name: string, contentType: string): boolean {
+  return detectFileKind(name, contentType) !== null || /^image\/(png|jpeg|gif|webp)$/i.test(contentType);
+}
+
 const MAX_LINKED_PAGES = 40;
 const MAX_LINKED_FILES = 300;
+
+/**
+ * Open the pages a student can reach when the Pages index is off: pages in
+ * modules, then every page those, the home page and the syllabus link to,
+ * following links from page to page.
+ */
+async function crawlLinkedPages(
+  courseId: number,
+  input: { modules: RawModule[]; front?: RawPage | null; syllabusHtml?: string | null },
+  opts: FetchOptions = {},
+): Promise<RawPage[]> {
+  const titles = new Map<string, string>();
+  const queue: string[] = [];
+  const add = (slug: string, title?: string) => {
+    if (titles.has(slug)) return;
+    titles.set(slug, title ?? slug.replace(/-/g, " "));
+    queue.push(slug);
+  };
+  const found: RawPage[] = [];
+  if (input.front?.url) {
+    titles.set(input.front.url, input.front.title ?? "Home page");
+    found.push({ ...input.front, front_page: true });
+  }
+  for (const it of input.modules.flatMap((m) => m.items ?? [])) {
+    if (it.type === "Page" && it.page_url) add(it.page_url, it.title);
+  }
+  for (const slug of extractPageSlugs(input.front?.body, courseId)) add(slug);
+  for (const slug of extractPageSlugs(input.syllabusHtml, courseId)) add(slug);
+
+  let opened = 0;
+  while (queue.length > 0 && opened < MAX_LINKED_PAGES) {
+    const batch = queue.splice(0, Math.min(8, MAX_LINKED_PAGES - opened));
+    opened += batch.length;
+    const results = await settle(
+      batch.map((slug) =>
+        canvasGet<RawPage>(`/api/v1/courses/${courseId}/pages/${encodeURIComponent(slug)}`, {}, opts).then(
+          (page) => ({ ...page, url: page.url ?? slug, title: page.title ?? titles.get(slug) }),
+        ),
+      ),
+    );
+    const fatal = results.errors.find(isFatal);
+    if (fatal) throw fatal;
+    for (const page of results.values) {
+      found.push(page);
+      for (const slug of extractPageSlugs(page.body, courseId)) add(slug);
+    }
+  }
+  return found;
+}
 
 export async function getCourseFiles(
   courseId: number,
@@ -658,6 +758,7 @@ export async function getCourseFiles(
       url: `${base}/courses/${courseId}/files/${f.id}`,
       resource: classifyResource({ title: name, contentType }),
       foundIn,
+      teachable: canTeach(name, contentType),
     };
   };
 
@@ -670,40 +771,38 @@ export async function getCourseFiles(
 
   // The Files tab is switched off for students. Canvas still serves the files
   // the instructor linked, so collect those instead.
-  const [modulesR, courseR, assignmentsR, announcementsR] = await Promise.all([
+  const [modulesR, courseR, assignmentsR, announcementsR, discussionsR, quizzesR, frontR] = await Promise.all([
     settle([listRawModules(courseId, opts)]),
     settle([canvasGet<RawCourse>(`/api/v1/courses/${courseId}`, { "include[]": ["syllabus_body"] }, opts)]),
     settle([listRawAssignments(courseId, opts)]),
     settle([listRawAnnouncements([courseId], 180, opts)]),
+    settle([listRawDiscussions(courseId, opts)]),
+    settle([listRawQuizzes(courseId, opts)]),
+    settle([getRawFrontPage(courseId, opts)]),
   ]);
-  const fatal = [...modulesR.errors, ...courseR.errors, ...assignmentsR.errors, ...announcementsR.errors].find(isFatal);
+  const fatal = [modulesR, courseR, assignmentsR, announcementsR, discussionsR, quizzesR, frontR]
+    .flatMap((r) => r.errors)
+    .find(isFatal);
   if (fatal) throw fatal;
 
   const modules = modulesR.values[0] ?? [];
-  const pageItems = modules
-    .flatMap((m) => m.items ?? [])
-    .filter((it) => it.type === "Page" && it.page_url)
-    .slice(0, MAX_LINKED_PAGES);
-  const pagesR = await settle(
-    pageItems.map(async (it) => {
-      const page = await canvasGet<RawPage>(
-        `/api/v1/courses/${courseId}/pages/${encodeURIComponent(it.page_url!)}`,
-        {},
-        opts,
-      );
-      return { title: page.title ?? it.title ?? it.page_url!, body: page.body };
-    }),
-  );
-  const pageFatal = pagesR.errors.find(isFatal);
-  if (pageFatal) throw pageFatal;
+  const front = frontR.values[0];
+  const syllabusHtml = courseR.values[0]?.syllabus_body;
+
+  const pageBodies = (await crawlLinkedPages(courseId, { modules, front, syllabusHtml }, opts)).map((p) => ({
+    title: p.title ?? p.url,
+    body: p.body,
+  }));
 
   const linked = [
     ...collectLinkedFiles({
       modules,
-      syllabusHtml: courseR.values[0]?.syllabus_body,
+      syllabusHtml,
       assignments: assignmentsR.values[0],
-      pages: pagesR.values,
+      pages: pageBodies,
       announcements: announcementsR.values[0],
+      discussions: discussionsR.values[0],
+      quizzes: quizzesR.values[0],
     }).values(),
   ].slice(0, MAX_LINKED_FILES);
 
@@ -724,6 +823,7 @@ export async function getCourseFiles(
         url: `${base}/courses/${courseId}/files/${l.id}`,
         resource: classifyResource({ title: l.title, contentType: "" }),
         foundIn: l.foundIn,
+        teachable: false,
       });
     }
   });
@@ -759,25 +859,29 @@ export async function getCoursePages(
     if (!isHiddenError(err)) throw err;
   }
 
-  // Pages index is off: list the pages that modules link to.
-  const modules = await listRawModules(courseId, opts).catch((err) => {
-    if (isHiddenError(err)) return [] as RawModule[];
-    throw err;
-  });
-  const pages = new Map<string, CoursePage>();
-  for (const m of modules) {
-    for (const it of m.items ?? []) {
-      if (it.type !== "Page" || !it.page_url || pages.has(it.page_url)) continue;
-      pages.set(it.page_url, {
-        id: it.page_url,
-        title: it.title ?? it.page_url.replace(/-/g, " "),
-        updatedAt: null,
-        frontPage: false,
-        url: it.html_url ?? `${base}/courses/${courseId}/pages/${it.page_url}`,
-      });
-    }
-  }
-  return { pages: [...pages.values()], hidden: true };
+  // Pages index is off: list the pages reachable from modules, the home page and the syllabus.
+  const [modulesR, courseR, frontR] = await Promise.all([
+    settle([listRawModules(courseId, opts)]),
+    settle([canvasGet<RawCourse>(`/api/v1/courses/${courseId}`, { "include[]": ["syllabus_body"] }, opts)]),
+    settle([getRawFrontPage(courseId, opts)]),
+  ]);
+  const fatal = [modulesR, courseR, frontR].flatMap((r) => r.errors).find(isFatal);
+  if (fatal) throw fatal;
+  const found = await crawlLinkedPages(
+    courseId,
+    { modules: modulesR.values[0] ?? [], front: frontR.values[0], syllabusHtml: courseR.values[0]?.syllabus_body },
+    opts,
+  );
+  return {
+    hidden: true,
+    pages: found.map((p) => ({
+      id: p.url,
+      title: p.title ?? p.url.replace(/-/g, " "),
+      updatedAt: p.updated_at ?? null,
+      frontPage: !!p.front_page,
+      url: p.html_url ?? `${base}/courses/${courseId}/pages/${p.url}`,
+    })),
+  };
 }
 
 // ---- assignments (one course) ------------------------------------------------------------

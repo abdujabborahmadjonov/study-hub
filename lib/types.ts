@@ -85,6 +85,8 @@ export type ModuleItem = {
   pointsPossible: number | null;
   completed: boolean | null;
   resource: ResourceMatch | null;
+  /** Canvas file id when the item is a file, so a lesson can be started from it. */
+  fileId: number | null;
 };
 
 export type CourseModule = {
@@ -125,6 +127,8 @@ export type CourseFile = {
   resource: ResourceMatch | null;
   /** Where the file was linked from, when the course's Files tab is hidden. */
   foundIn: string | null;
+  /** True when the AI tutor can read this kind of file. */
+  teachable: boolean;
 };
 
 export type CoursePage = {
@@ -229,7 +233,7 @@ export type ChatMetadata = {
   model?: string;
   sources?: CitedSource[];
   /** How the context was retrieved. */
-  retrieval?: "hybrid" | "keyword" | "none";
+  retrieval?: "hybrid" | "keyword" | "none" | "lesson";
 };
 
 export type ConversationSummary = {
@@ -249,4 +253,15 @@ export type SettingsResponse = {
   providers: { anthropic: boolean; openai: boolean };
   canvasConfigured: boolean;
   defaultMaxFileMb: number;
+};
+
+/** The course file a lesson chat is about. */
+export type ChatFocus = { courseId: number; fileId: number; name: string };
+
+export type LessonInfo = {
+  fileId: number;
+  title: string;
+  status: "in_progress" | "done";
+  conversationId: string | null;
+  updatedAt: number;
 };

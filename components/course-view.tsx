@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { courseHue, formatBytes, formatDate, formatDue, formatPercent, formatPoints } from "@/lib/format";
 import type {
   CourseDetail,
@@ -10,17 +10,66 @@ import type {
   CoursePage,
   Deadline,
   GradeBreakdown,
+  LessonInfo,
   ModuleItem,
   ResourceLink,
   ResourceMatch,
   SubmissionStatus,
 } from "@/lib/types";
-import { useApi, useApp, useNow } from "./app-context";
+import { fetchJson, useApi, useApp, useNow } from "./app-context";
 import { DeadlineRow } from "./dashboard";
 import { ArrowLeftIcon, BookIcon, ChevronIcon, ExternalIcon, FileIcon, SparkIcon } from "./icons";
 import { Badge, Button, Card, EmptyState, ErrorPanel, ExternalLink, SectionTitle, Skeleton, Tabs, cx } from "./ui";
 
 type TabId = "overview" | "modules" | "assignments" | "files" | "pages" | "grades";
+
+// ---- lessons ("teach me this file") ----------------------------------------------------
+
+const CourseContext = createContext<{ courseId: number; lessons: Map<number, LessonInfo> }>({
+  courseId: 0,
+  lessons: new Map(),
+});
+
+/** Which files of the course have a lesson started or finished. */
+function useLessons(courseId: number): Map<number, LessonInfo> {
+  const { lessonVersion } = useApp();
+  const [lessons, setLessons] = useState<Map<number, LessonInfo>>(() => new Map());
+  useEffect(() => {
+    let cancelled = false;
+    fetchJson<{ lessons: LessonInfo[] }>(`/api/courses/${courseId}/lessons`)
+      .then((d) => {
+        if (!cancelled) setLessons(new Map(d.lessons.map((l) => [l.fileId, l])));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [courseId, lessonVersion]);
+  return lessons;
+}
+
+/** Starts, resumes or reviews the AI lesson on one file. */
+function TeachButton({ fileId, name }: { fileId: number; name: string }) {
+  const { courseId, lessons } = useContext(CourseContext);
+  const { teachFile } = useApp();
+  const lesson = lessons.get(fileId);
+  const done = lesson?.status === "done";
+  return (
+    <span className="flex items-center gap-1.5">
+      {done && <Badge tone="green">Studied</Badge>}
+      {lesson && !done && <Badge tone="amber">In progress</Badge>}
+      <Button
+        size="sm"
+        variant={lesson ? "secondary" : "primary"}
+        onClick={() => teachFile({ courseId, fileId, name }, lesson?.conversationId ?? null)}
+        title="The AI tutor reads this whole file and teaches it step by step"
+      >
+        <SparkIcon size={13} />
+        {done ? "Review" : lesson?.conversationId ? "Continue lesson" : "Teach me"}
+      </Button>
+    </span>
+  );
+}
 
 const CATEGORY_TONE = {
   textbook: "violet",
@@ -188,6 +237,7 @@ function ModuleItemRow({ item }: { item: ModuleItem }) {
       <div className="flex items-center gap-1.5">
         {item.resource && <ResourceBadge match={item.resource} />}
         {item.completed === true && <Badge tone="green">Done</Badge>}
+        {item.fileId != null && <TeachButton fileId={item.fileId} name={item.title} />}
       </div>
     </li>
   );
@@ -327,15 +377,20 @@ function Files({ courseId }: { courseId: number }) {
   const { data, error, loading, reload } = useApi<{ files: CourseFile[]; hidden: boolean }>(
     `/api/courses/${courseId}/files`,
   );
+  const { lessons } = useContext(CourseContext);
+  const { teachFile } = useApp();
   if (error && !data) return <ErrorPanel error={error} onRetry={reload} compact />;
   if (loading && !data) return <Skeleton className="h-64" />;
   const files = data?.files ?? [];
   const hidden = !!data?.hidden;
+  const teachable = files.filter((f) => f.teachable);
+  const studied = teachable.filter((f) => lessons.get(f.id)?.status === "done").length;
+  const next = teachable.find((f) => lessons.get(f.id)?.status !== "done");
   if (files.length === 0) {
     return (
       <EmptyState title={hidden ? "Files section is turned off" : "No files"}>
         {hidden
-          ? "Your instructor has hidden Files for this course, and no files are linked from its modules, assignments, pages or announcements. Check the Modules tab for external links."
+          ? "Your instructor has hidden Files for this course, and no files are linked from its modules, assignments, pages, quizzes, discussions or announcements. Check the Modules tab for external links."
           : "Nothing has been uploaded to this course’s Files."}
       </EmptyState>
     );
@@ -345,8 +400,37 @@ function Files({ courseId }: { courseId: number }) {
       {hidden && (
         <HiddenNote>
           Your instructor has hidden the Files section for this course, so Canvas will not list everything. These are
-          the files linked from modules, the syllabus, assignments, pages and announcements.
+          the files found by opening the modules, home page, syllabus, pages, assignments, quizzes, discussions and
+          announcements.
         </HiddenNote>
+      )}
+      {teachable.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 dark:border-emerald-900 dark:bg-emerald-950/30">
+          <div className="min-w-0 flex-1 basis-56">
+            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+              {studied} of {teachable.length} files studied
+            </p>
+            <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-emerald-100 dark:bg-emerald-950">
+              <div
+                className="h-full rounded-full bg-emerald-600 transition-[width]"
+                style={{ width: `${(studied / teachable.length) * 100}%` }}
+              />
+            </div>
+            <p className="mt-1.5 text-xs text-zinc-600 dark:text-zinc-400">
+              &ldquo;Teach me&rdquo; has the AI tutor read the whole file and teach it part by part.
+            </p>
+          </div>
+          {next && (
+            <Button
+              variant="primary"
+              onClick={() =>
+                teachFile({ courseId, fileId: next.id, name: next.name }, lessons.get(next.id)?.conversationId ?? null)
+              }
+            >
+              <SparkIcon size={15} /> Teach me the next file
+            </Button>
+          )}
+        </div>
       )}
       <Card className="overflow-hidden">
         <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
@@ -364,6 +448,7 @@ function Files({ courseId }: { courseId: number }) {
                 </p>
               </div>
               {f.resource && <ResourceBadge match={f.resource} />}
+              {f.teachable && <TeachButton fileId={f.id} name={f.name} />}
             </li>
           ))}
         </ul>
@@ -393,7 +478,8 @@ function Pages({ courseId }: { courseId: number }) {
     <div className="space-y-3">
       {hidden && (
         <HiddenNote>
-          Your instructor has hidden the Pages section for this course. These are the pages linked from its modules.
+          Your instructor has hidden the Pages section for this course. These are the pages reachable from
+          the modules, the home page and the syllabus.
         </HiddenNote>
       )}
       <Card className="overflow-hidden">
@@ -522,8 +608,11 @@ export function CourseView({ courseId }: { courseId: number }) {
   const { data, error, loading, reload } = useApi<CourseDetail>(`/api/courses/${courseId}`);
   const { askAi } = useApp();
   const [tab, setTab] = useState<TabId>("overview");
+  const lessons = useLessons(courseId);
+  const courseContext = useMemo(() => ({ courseId, lessons }), [courseId, lessons]);
 
   return (
+    <CourseContext.Provider value={courseContext}>
     <div className="space-y-6">
       <Link
         href="/"
@@ -604,5 +693,6 @@ export function CourseView({ courseId }: { courseId: number }) {
         </>
       ) : null}
     </div>
+    </CourseContext.Provider>
   );
 }

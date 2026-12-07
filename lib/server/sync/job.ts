@@ -8,8 +8,12 @@ import { embedTexts, embeddingsAvailable, toBlob } from "../ai";
 import { CanvasError, canvasDownload, canvasGet, getCanvasConfig } from "../canvas/client";
 import {
   collectLinkedFiles,
+  extractPageSlugs,
   fetchFileMeta,
+  getRawFrontPage,
   listRawAnnouncements,
+  listRawDiscussions,
+  listRawQuizzes,
   listRawAssignments,
   listRawCourses,
   listRawFiles,
@@ -243,7 +247,8 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
   // -- discover ------------------------------------------------------------------
   state.phase = "Reading course structure";
 
-  const [withSyllabus, assignments, modules, pageList, announcements, fileList] = await Promise.all([
+  const [withSyllabus, assignments, modules, pageList, announcements, fileList, discussions, quizzes, frontPage] =
+    await Promise.all([
     optional("syllabus", state, async () => [
       await canvasGet<RawCourse>(`/api/v1/courses/${courseId}`, { "include[]": ["syllabus_body"] }, FRESH),
     ]),
@@ -252,6 +257,9 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
     optional("pages", state, () => listRawPages(courseId, FRESH)),
     optional("announcements", state, () => listRawAnnouncements([courseId], 180, FRESH)),
     optional("files", state, () => listRawFiles(courseId, FRESH)),
+    optional("discussions", state, () => listRawDiscussions(courseId, FRESH)),
+    optional("quizzes", state, () => listRawQuizzes(courseId, FRESH)),
+    optional("home page", state, async () => [await getRawFrontPage(courseId, FRESH)]),
   ]);
 
   // Which module does each page/file belong to? (Used in citations.)
@@ -289,22 +297,74 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
     });
   }
 
-  // Pages: the Pages index (when visible) plus pages only reachable through modules.
+  // Pages: the Pages index (when visible), pages reachable through modules, the
+  // home page, and pages those link to. Bodies are read once and reused, both
+  // for indexing and to find the files and further pages they link to.
   const pages = new Map<string, RawPage | null>();
   for (const p of pageList) pages.set(p.url, p);
   for (const url of pageModule.keys()) if (!pages.has(url)) pages.set(url, null);
-  // Page bodies are read once: for indexing, and to find the files they link to.
   const pageBodies = new Map<string, Promise<string>>();
+  if (frontPage[0]?.url) {
+    if (!pages.has(frontPage[0].url)) pages.set(frontPage[0].url, frontPage[0]);
+    pageBodies.set(frontPage[0].url, Promise.resolve(frontPage[0].body ?? ""));
+  }
   const pageBody = (pageUrl: string) => {
     let body = pageBodies.get(pageUrl);
     if (!body) {
       body = canvasGet<RawPage>(`/api/v1/courses/${courseId}/pages/${encodeURIComponent(pageUrl)}`, {}, FRESH).then(
-        (page) => page.body ?? "",
+        (page) => {
+          // Pages found only through a link arrive here first: keep their real title and date.
+          if (!pages.get(pageUrl)) pages.set(pageUrl, { ...page, url: pageUrl });
+          return page.body ?? "";
+        },
       );
       pageBodies.set(pageUrl, body);
     }
     return body;
   };
+
+  state.phase = "Opening pages";
+  const syllabusHtml = withSyllabus[0]?.syllabus_body ?? "";
+  const scannedPages: Array<{ title: string; body: string }> = [];
+  const titleOf = (slug: string) => pages.get(slug)?.title ?? slug.replace(/-/g, " ");
+  // Start from pages linked in the syllabus, then follow page-to-page links.
+  let frontier = [...pages.keys()];
+  for (const slug of extractPageSlugs(syllabusHtml, courseId)) {
+    if (!pages.has(slug)) {
+      pages.set(slug, null);
+      frontier.push(slug);
+    }
+  }
+  while (frontier.length > 0 && scannedPages.length < MAX_PAGES_SCANNED) {
+    const batch = frontier.slice(0, MAX_PAGES_SCANNED - scannedPages.length);
+    frontier = [];
+    const bodies = await Promise.all(
+      batch.map(async (slug) => {
+        try {
+          return await pageBody(slug);
+        } catch (err) {
+          if (isFatal(err)) throw err;
+          return null;
+        }
+      }),
+    );
+    bodies.forEach((body, i) => {
+      const slug = batch[i];
+      if (body === null) {
+        // A link to a page that does not exist or is not published.
+        if (!pageList.some((p) => p.url === slug) && !pageModule.has(slug)) pages.delete(slug);
+        return;
+      }
+      scannedPages.push({ title: titleOf(slug), body });
+      for (const linked of extractPageSlugs(body, courseId)) {
+        if (!pages.has(linked)) {
+          pages.set(linked, null);
+          frontier.push(linked);
+        }
+      }
+    });
+  }
+
   for (const [pageUrl, listed] of pages) {
     items.push({
       sourceType: "page",
@@ -312,7 +372,7 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
       title: listed?.title ?? pageUrl.replace(/-/g, " "),
       url: listed?.html_url ?? `${base}/courses/${courseId}/pages/${pageUrl}`,
       moduleName: pageModule.get(pageUrl) ?? null,
-      // Unknown for module-only pages, which forces a (cheap) re-read.
+      // Unknown for pages found only through links, which forces a (cheap) re-read.
       version: listed?.updated_at ?? null,
       load: async () => [{ location: null, text: htmlToText(await pageBody(pageUrl)) }],
     });
@@ -336,22 +396,14 @@ async function syncCourse(course: RawCourse, state: SyncProgress) {
   // syllabus, assignments, pages and announcements. Instructors often hide the
   // Files tab, in which case the links are the only way to find them.
   state.phase = "Looking for linked files";
-  const scannedPages = await Promise.all(
-    [...pages.entries()].slice(0, MAX_PAGES_SCANNED).map(async ([pageUrl, listed]) => {
-      try {
-        return { title: listed?.title ?? pageUrl.replace(/-/g, " "), body: await pageBody(pageUrl) };
-      } catch (err) {
-        if (isFatal(err)) throw err;
-        return { title: pageUrl, body: "" };
-      }
-    }),
-  );
   const linked = collectLinkedFiles({
     modules,
-    syllabusHtml: withSyllabus[0]?.syllabus_body,
+    syllabusHtml,
     assignments,
     pages: scannedPages,
     announcements,
+    discussions,
+    quizzes,
   });
   const files = new Map<number, RawFile>();
   for (const f of fileList) files.set(f.id, f);

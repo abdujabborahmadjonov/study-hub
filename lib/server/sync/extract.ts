@@ -35,7 +35,8 @@ export async function extractFile(kind: FileKind, data: Buffer): Promise<Section
   }
 }
 
-async function extractPdf(data: Buffer): Promise<Section[]> {
+/** Text per page, plus the real page count (scanned pages have no text). */
+export async function readPdf(data: Buffer): Promise<{ sections: Section[]; pageCount: number }> {
   const { PDFParse } = await import("pdf-parse");
   const parser = new PDFParse({ data: new Uint8Array(data) });
   try {
@@ -43,11 +44,15 @@ async function extractPdf(data: Buffer): Promise<Section[]> {
     const pages = result.pages
       .map((p) => ({ location: `p. ${p.num}`, text: normalizeWhitespace(p.text) }))
       .filter((p) => p.text.length > 0);
-    if (pages.length > 0) return pages;
-    return [{ location: null, text: normalizeWhitespace(result.text ?? "") }];
+    const sections = pages.length > 0 ? pages : [{ location: null, text: normalizeWhitespace(result.text ?? "") }];
+    return { sections, pageCount: result.pages.length };
   } finally {
     await parser.destroy().catch(() => {});
   }
+}
+
+async function extractPdf(data: Buffer): Promise<Section[]> {
+  return (await readPdf(data)).sections;
 }
 
 async function extractDocx(data: Buffer): Promise<Section[]> {
